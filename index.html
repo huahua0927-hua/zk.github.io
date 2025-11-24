@@ -1,0 +1,390 @@
+
+```html
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>3D 宝可梦迷宫：方块大冒险</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #222; font-family: 'Courier New', Courier, monospace; }
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            color: white; pointer-events: none; text-shadow: 2px 2px 0 #000;
+        }
+        #start-screen {
+            background: rgba(0,0,0,0.8); pointer-events: auto; cursor: pointer;
+            width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center;
+            z-index: 10;
+        }
+        h1 { font-size: 40px; margin-bottom: 10px; color: #FFCB05; -webkit-text-stroke: 2px #3B4CCA; }
+        p { font-size: 18px; color: #eee; }
+        .blink { animation: blinker 1s linear infinite; }
+        @keyframes blinker { 50% { opacity: 0; } }
+        #level-indicator { position: absolute; top: 20px; left: 20px; font-size: 24px; font-weight: bold; }
+        #msg { position: absolute; bottom: 50px; width: 100%; text-align: center; font-size: 20px; color: #FFCB05; }
+    </style>
+    <!-- 引入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+
+<div id="ui-layer">
+    <div id="level-indicator">LEVEL 1</div>
+    <div id="msg"></div>
+    <div id="start-screen">
+        <h1>方块宝可梦：迷宫探险</h1>
+        <p>按 [WASD] 或 [方向键] 移动</p>
+        <p class="blink">>>> 点击屏幕开始游戏 <<<</p>
+    </div>
+</div>
+
+<script>
+/**
+ * 🎵 8-bit 音频合成器 (无需外部文件)
+ */
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const audioSys = {
+    isPlaying: false,
+    playTone: (freq, type, duration, vol=0.1) => {
+        if(audioCtx.state === 'suspended') audioCtx.resume();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+    },
+    bgmTick: 0,
+    playBGM: () => {
+        if(!audioSys.isPlaying) return;
+        // 简单的宝可梦风格 Loop
+        const notes = [261, 329, 392, 523, 392, 329, 293, 349, 440, 587, 440, 349];
+        const note = notes[audioSys.bgmTick % notes.length];
+        audioSys.playTone(note, 'square', 0.1, 0.03);
+        audioSys.bgmTick++;
+        setTimeout(audioSys.playBGM, 200);
+    },
+    sfxWalk: () => audioSys.playTone(100, 'triangle', 0.05, 0.1),
+    sfxBump: () => audioSys.playTone(60, 'sawtooth', 0.1, 0.1),
+    sfxWin: () => {
+        [523, 659, 783, 1046].forEach((f, i) => setTimeout(() => audioSys.playTone(f, 'square', 0.2, 0.1), i*100));
+    }
+};
+
+/**
+ * 🗺️ 关卡设计
+ * 1=墙, 0=路, 9=起点, 2=精灵球(终点)
+ */
+const levels = [
+    [ // Level 1: 简单直路
+        [1,1,1,1,1,1,1],
+        [1,9,0,0,1,2,1],
+        [1,1,1,0,1,0,1],
+        [1,1,1,0,0,0,1],
+        [1,1,1,1,1,1,1]
+    ],
+    [ // Level 2: 绕弯
+        [1,1,1,1,1,1,1,1],
+        [1,9,0,0,0,0,0,1],
+        [1,1,1,1,1,1,0,1],
+        [1,2,0,1,0,0,0,1],
+        [1,1,0,1,0,1,1,1],
+        [1,0,0,0,0,1,1,1],
+        [1,1,1,1,1,1,1,1]
+    ],
+    [ // Level 3: 复杂
+        [1,1,1,1,1,1,1,1,1],
+        [1,2,1,0,0,0,0,0,1],
+        [1,0,1,0,1,1,1,0,1],
+        [1,0,0,0,1,9,1,0,1],
+        [1,0,1,1,1,0,1,0,1],
+        [1,0,0,0,0,0,0,0,1],
+        [1,1,1,1,1,1,1,1,1]
+    ]
+];
+
+/**
+ * ⚙️ 游戏核心逻辑
+ */
+let scene, camera, renderer;
+let player, goal;
+let walls = [];
+let currentLevel = 0;
+let isMoving = false;
+let playerGridPos = {x:1, z:1};
+const TILE_SIZE = 10;
+
+// 初始化 Three.js
+function init() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x87CEEB); // 天空蓝
+    scene.fog = new THREE.Fog(0x87CEEB, 20, 100);
+
+    camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 40, 30);
+    camera.lookAt(0, 0, 0);
+
+    renderer = new THREE.WebGLRenderer({antialias: true});
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // 灯光
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+    scene.add(ambientLight);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+    dirLight.position.set(50, 100, 50);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    loadLevel(currentLevel);
+    
+    window.addEventListener('resize', onWindowResize, false);
+    document.addEventListener('keydown', onKeyDown, false);
+}
+
+// 生成皮卡丘体素模型
+function createPlayer() {
+    const group = new THREE.Group();
+
+    // 身体 (黄色)
+    const bodyGeo = new THREE.BoxGeometry(6, 6, 6);
+    const bodyMat = new THREE.MeshStandardMaterial({color: 0xFFCB05}); // 皮卡丘黄
+    const body = new THREE.Mesh(bodyGeo, bodyMat);
+    body.position.y = 3;
+    body.castShadow = true;
+    group.add(body);
+
+    // 耳朵
+    const earGeo = new THREE.BoxGeometry(1.5, 4, 1.5);
+    const earMat = new THREE.MeshStandardMaterial({color: 0xFFCB05});
+    const tipMat = new THREE.MeshStandardMaterial({color: 0x000000});
+    
+    const leftEar = new THREE.Mesh(earGeo, earMat);
+    leftEar.position.set(-2, 7, 0);
+    leftEar.rotation.z = 0.3;
+    
+    const rightEar = new THREE.Mesh(earGeo, earMat);
+    rightEar.position.set(2, 7, 0);
+    rightEar.rotation.z = -0.3;
+    
+    group.add(leftEar, rightEar);
+
+    // 腮红
+    const cheekGeo = new THREE.BoxGeometry(1, 1, 0.5);
+    const cheekMat = new THREE.MeshStandardMaterial({color: 0xFF0000});
+    const lCheek = new THREE.Mesh(cheekGeo, cheekMat);
+    lCheek.position.set(-2, 2, 3);
+    const rCheek = new THREE.Mesh(cheekGeo, cheekMat);
+    rCheek.position.set(2, 2, 3);
+    group.add(lCheek, rCheek);
+
+    // 尾巴 (简单的折线)
+    const tailGeo = new THREE.BoxGeometry(2, 4, 1);
+    const tail = new THREE.Mesh(tailGeo, bodyMat);
+    tail.position.set(0, 4, -3);
+    tail.rotation.x = 0.5;
+    group.add(tail);
+
+    return group;
+}
+
+// 生成精灵球 (终点)
+function createGoal() {
+    const group = new THREE.Group();
+    const ballGeo = new THREE.SphereGeometry(2.5, 16, 16);
+    
+    // 上半部分红，下半部分白 (简单模拟)
+    const topMat = new THREE.MeshStandardMaterial({color: 0xFF0000});
+    const botMat = new THREE.MeshStandardMaterial({color: 0xFFFFFF});
+    
+    const top = new THREE.Mesh(new THREE.SphereGeometry(2.5, 16, 16, 0, Math.PI * 2, 0, Math.PI/2), topMat);
+    const bot = new THREE.Mesh(new THREE.SphereGeometry(2.5, 16, 16, 0, Math.PI * 2, Math.PI/2, Math.PI/2), botMat);
+    
+    group.add(top);
+    group.add(bot);
+    
+    group.position.y = 2.5;
+    
+    // 动画效果
+    group.userData = { floatOffset: 0 };
+    return group;
+}
+
+function loadLevel(lvlIdx) {
+    // 清理场景
+    walls.forEach(w => scene.remove(w));
+    walls = [];
+    if(goal) scene.remove(goal);
+    
+    const map = levels[lvlIdx];
+    document.getElementById('level-indicator').innerText = `LEVEL ${lvlIdx + 1}`;
+
+    // 生成地图
+    const wallGeo = new THREE.BoxGeometry(TILE_SIZE, TILE_SIZE, TILE_SIZE);
+    const wallMat = new THREE.MeshStandardMaterial({color: 0x5E4B35}); // 岩石色
+    const floorGeo = new THREE.BoxGeometry(TILE_SIZE, 1, TILE_SIZE);
+    const floorMat = new THREE.MeshStandardMaterial({color: 0x4CAF50}); // 草地
+
+    for(let z=0; z<map.length; z++) {
+        for(let x=0; x<map[z].length; x++) {
+            const type = map[z][x];
+            
+            // 地板 (所有格子都有)
+            const floor = new THREE.Mesh(floorGeo, floorMat);
+            floor.position.set(x * TILE_SIZE, -0.5, z * TILE_SIZE);
+            floor.receiveShadow = true;
+            walls.push(floor);
+            scene.add(floor);
+
+            if(type === 1) { // 墙
+                const wall = new THREE.Mesh(wallGeo, wallMat);
+                wall.position.set(x * TILE_SIZE, TILE_SIZE/2, z * TILE_SIZE);
+                wall.castShadow = true;
+                wall.receiveShadow = true;
+                
+                // 简单的黑色边框效果
+                const edges = new THREE.EdgesGeometry(wallGeo);
+                const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({color: 0x3e3223}));
+                wall.add(line);
+
+                walls.push(wall);
+                scene.add(wall);
+            } else if (type === 9) { // 起点
+                if(!player) {
+                    player = createPlayer();
+                    scene.add(player);
+                }
+                playerGridPos = {x, z};
+                player.position.set(x * TILE_SIZE, 0, z * TILE_SIZE);
+                player.rotation.y = Math.PI; // 面向镜头
+            } else if (type === 2) { // 终点
+                goal = createGoal();
+                goal.position.set(x * TILE_SIZE, 3, z * TILE_SIZE);
+                scene.add(goal);
+            }
+        }
+    }
+}
+
+function onKeyDown(e) {
+    if(isMoving) return;
+    if(document.getElementById('start-screen').style.display !== 'none') return;
+
+    let dx = 0;
+    let dz = 0;
+
+    switch(e.key) {
+        case 'ArrowUp': case 'w': case 'W': dz = -1; player.rotation.y = Math.PI; break;
+        case 'ArrowDown': case 's': case 'S': dz = 1; player.rotation.y = 0; break;
+        case 'ArrowLeft': case 'a': case 'A': dx = -1; player.rotation.y = -Math.PI/2; break;
+        case 'ArrowRight': case 'd': case 'D': dx = 1; player.rotation.y = Math.PI/2; break;
+        default: return;
+    }
+
+    const targetX = playerGridPos.x + dx;
+    const targetZ = playerGridPos.z + dz;
+    
+    // 碰撞检测
+    const map = levels[currentLevel];
+    if(targetZ >= 0 && targetZ < map.length && targetX >= 0 && targetX < map[0].length) {
+        if(map[targetZ][targetX] !== 1) {
+            // 移动
+            movePlayer(targetX, targetZ);
+        } else {
+            audioSys.sfxBump();
+        }
+    }
+}
+
+function movePlayer(tx, tz) {
+    isMoving = true;
+    audioSys.sfxWalk();
+    
+    const startPos = player.position.clone();
+    const endPos = new THREE.Vector3(tx * TILE_SIZE, 0, tz * TILE_SIZE);
+    let progress = 0;
+
+    function animateMove() {
+        progress += 0.1; // 移动速度
+        if(progress >= 1) {
+            player.position.copy(endPos);
+            playerGridPos = {x: tx, z: tz};
+            isMoving = false;
+            checkWin();
+            return;
+        }
+
+        // 简单的抛物线跳跃
+        player.position.lerpVectors(startPos, endPos, progress);
+        player.position.y = Math.sin(progress * Math.PI) * 2; // 跳跃高度
+        requestAnimationFrame(animateMove);
+    }
+    animateMove();
+}
+
+function checkWin() {
+    const map = levels[currentLevel];
+    if(map[playerGridPos.z][playerGridPos.x] === 2) {
+        audioSys.sfxWin();
+        document.getElementById('msg').innerText = "捕获成功! 下一关...";
+        
+        setTimeout(() => {
+            currentLevel++;
+            document.getElementById('msg').innerText = "";
+            if(currentLevel >= levels.length) {
+                document.getElementById('level-indicator').innerText = "全通关！";
+                document.getElementById('msg').innerText = "恭喜你成为宝可梦大师！";
+                currentLevel = 0; // 循环
+                setTimeout(() => loadLevel(0), 3000);
+            } else {
+                loadLevel(currentLevel);
+            }
+        }, 1000);
+    }
+}
+
+function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+
+    if(goal) {
+        goal.rotation.y += 0.05;
+        goal.userData.floatOffset += 0.05;
+        goal.position.y = 3 + Math.sin(goal.userData.floatOffset) * 0.5;
+    }
+
+    if(player) {
+        // 摄像机平滑跟随
+        const targetCamPos = new THREE.Vector3(player.position.x, 40, player.position.z + 30);
+        camera.position.lerp(targetCamPos, 0.05);
+        camera.lookAt(player.position.x, 0, player.position.z);
+    }
+
+    renderer.render(scene, camera);
+}
+
+// 开始界面点击逻辑
+document.getElementById('start-screen').addEventListener('click', () => {
+    document.getElementById('start-screen').style.display = 'none';
+    init();
+    animate();
+    audioSys.isPlaying = true;
+    audioSys.playBGM();
+});
+
+</script>
+</body>
+</html>
+```
+
